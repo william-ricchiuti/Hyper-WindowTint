@@ -5,6 +5,75 @@ All notable changes to `hyper-windowtint` will be documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+Restart Hyper after updating. Until then, open windows run the old half of
+the plugin, which doesn't understand the new messages: new tabs get a color
+that doesn't match their project, and `cd` changes nothing.
+
+With the default palette, the first 12 projects you open after starting Hyper
+get the same colors as in 0.3.10, if you open them in the same order. After
+that colors can differ, see "Colors run out later" below.
+
+### Fixed
+- `palette` and `glow: false` did nothing. They work now, and so do changes
+  to any option when you save `~/.hyper.js`. If you have either in your config
+  already, your windows will look different after this update.
+- View > Reload (Cmd+Shift+R) no longer gives open tabs random colors.
+- Updating plugins no longer makes Hyper forget every project's color.
+- Colors run out later. Every folder ever visited used one up. Now, once all
+  colors have been handed out, a new project takes the one that no open tab
+  has used for the longest time.
+- A new tab is no longer painted in a wrong color first.
+- Folders with `%`, `#` or `?` in their name are recognized.
+- A folder on another computer, over ssh, no longer gets the color of the
+  local folder with the same path. IP addresses are compared whole.
+- Going from a slow folder to a fast one could end on the slow one's color.
+- `git init` and `git clone` are noticed in folders visited before.
+- `~/notes` and `~/notes/` are one project.
+- The search for `.git` stops at the home folder also when that is a link.
+- On Windows, a `\\server\share` path in a shell's report is no longer looked
+  up. Not tested on Windows.
+- Other plugins that listen for OSC 7 get it too.
+- `borderWidth` takes a number, including `0`. A value that isn't a length
+  falls back to `3px`; it used to remove the border and the glow.
+- Quotes and backslashes in a palette name no longer break the badge.
+- README: the bash snippet hid the last exit code from the rest of
+  `PROMPT_COMMAND`. All three snippets now percent-encode the folder.
+
+### Changed
+- `palette` takes 3-digit colors such as `#f00`, colors without the `#`, and
+  entries without a name. Entries it can't use give a warning on the console.
+- A folder without `.git` that you open through a link counts as the folder
+  the link points to. Its color can differ from 0.3.10.
+- `engines` asks for Hyper 3.1.0. Version 3.0 never could load the plugin.
+- README corrected: colors are not random, most prompts do not send OSC 7
+  (fish 4 and oh-my-zsh do), and there is no colored line in the tab bar apart
+  from the window border.
+
+### Removed
+- A CSS rule for the tab bar's top line that never drew anything.
+
+### Added
+- Tests (`npm test`) and a GitHub Actions workflow that runs them on Linux and
+  macOS. They use a stand-in for Hyper. This version has not been run in a
+  real Hyper window yet.
+
+## [0.3.10] - 2026-06-28
+
+### Changed
+- Each new project gets the unused color whose hue is farthest from the ones
+  in use. Before, similar colors such as several blues could end up side by
+  side.
+
+## [0.3.9] - 2026-06-22
+
+### Fixed
+- The search for an unused color is never skipped. Once all 12 are taken, a
+  project's repeated color is worked out from its path, so it stays the same
+  instead of changing between attempts.
+- The search for `.git` stops at the home folder.
+
 ## [0.3.8] - 2026-05-16
 
 ### Changed
@@ -42,6 +111,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that hashes to an unused slot. The first 12 distinct project roots in
   a Hyper session are now guaranteed to get 12 distinct colors; only
   projects 13+ have to collide.
+  (Note added later: this was not a guarantee. Every folder visited counted
+  as a project, closed ones too, and a custom `palette` was ignored.)
 
 ## [0.3.4] - 2026-05-16
 
