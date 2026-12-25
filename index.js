@@ -421,7 +421,9 @@ exports.onUnload = () => {
   try {
     openWindows().forEach((win) => {
       const listeners = mainListeners.get(win) || {};
-      Object.keys(listeners).forEach((event) => win.rpc.removeListener(event, listeners[event]));
+      // In Hyper 4 only the emitter inside `rpc` can remove a listener.
+      const target = win.rpc.removeListener ? win.rpc : win.rpc.emitter;
+      Object.keys(listeners).forEach((event) => target.removeListener(event, listeners[event]));
       mainListeners.delete(win);
     });
   } catch (e) { /* the old copy is going away anyway */ }

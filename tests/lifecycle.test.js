@@ -55,7 +55,7 @@ test('a custom palette survives a plugin update and a reload', async () => {
   assert.deepEqual(await look(window, uids), before);
 });
 
-for (const hyper4 of [false]) {
+for (const hyper4 of [false, true]) {
   test(`updates do not pile up listeners, Hyper ${hyper4 ? 4 : 3}`, async () => {
     const { hyper, window, roots } = setUp({ hyper4 });
     const uid = await window.tab(roots[0]);
