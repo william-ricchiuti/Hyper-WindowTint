@@ -9,6 +9,9 @@
     "CHANGELOG.md",
     "LICENSE"
   ],
+  "scripts": {
+    "test": "node --test tests/*.test.js"
+  },
   "keywords": [
     "hyper",
     "hyper-plugin",
@@ -34,6 +37,6 @@
   "license": "MIT",
   "author": "William Ricchiuti",
   "engines": {
-    "hyper": ">=3.0.0"
+    "hyper": ">=3.1.0"
   }
 }
