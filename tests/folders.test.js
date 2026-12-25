@@ -196,3 +196,22 @@ test('other plugins still see the folder reports', async () => {
   terminal.unmount();
   assert.equal(terminal.handlers.length, 1, 'only the plugin\'s own handler is removed');
 });
+
+test('a tab in a repo behind a symlink keeps its color when its folder is deleted', async () => {
+  const { machine, window } = setUp();
+  machine.links.set('/Users/will/link', CODE);
+  machine.mkdir(`${CODE}/a/src`);
+  const uid = await window.tab('/Users/will/link/a/src');
+  const before = window.color;
+  machine.dirs.delete(`${CODE}/a/src`);
+  assert.equal(await window.cd(uid, '/Users/will/link/a/src'), before);
+});
+
+test('a report with an impossibly long path is ignored', async () => {
+  const { machine, window } = setUp();
+  const uid = await window.tab(`${CODE}/a`);
+  const before = window.color;
+  machine.touched.length = 0;
+  assert.equal(await window.cd(uid, '/a'.repeat(50000)), before);
+  assert.deepEqual(machine.touched, []);
+});

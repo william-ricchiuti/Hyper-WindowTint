@@ -196,7 +196,8 @@ async function findProject(folder) {
   let dir = start;
   for (;;) {
     const isRepo = await access(path.join(dir, '.git')).then(() => true, () => false);
-    if (isRepo) return dir;
+    // `start` still has its symlinks when the folder was just deleted.
+    if (isRepo) return realpath(dir).catch(() => dir);
     const parent = path.dirname(dir);
     if (dir === home || dir === parent) return start;
     dir = parent;
@@ -230,6 +231,8 @@ function firstPart(hostname) {
   return /^[\d.]+$/.test(name) ? name : name.split('.')[0]; // an IP address stays whole
 }
 
+const MAX_PATH_LENGTH = 4096;
+
 // An OSC 7 report looks like `file://hostname/path`. Returns the project, a
 // promise of it, or null for a report we can't use.
 function projectFromReport(report) {
@@ -241,6 +244,9 @@ function projectFromReport(report) {
   // and `100%` can't be decoded. Not using `new URL` for the same reason: it
   // cuts a raw path at `#` or `?`.
   try { folder = decodeURIComponent(folder); } catch (e) { /* it was raw */ }
+  // No real path is this long. Looking for `.git` in each part of one that a
+  // program made up could keep Hyper's main process busy for minutes.
+  if (folder.length > MAX_PATH_LENGTH) return null;
 
   // Over ssh the report names the other computer. Its folders are not on
   // this disk, so never look them up here: each one is its own project, and

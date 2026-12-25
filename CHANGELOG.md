@@ -31,6 +31,8 @@ that colors can differ, see "Colors run out later" below.
 - Going from a slow folder to a fast one could end on the slow one's color.
 - `git init` and `git clone` are noticed in folders visited before.
 - `~/notes` and `~/notes/` are one project.
+- A report with an impossibly long path is ignored. Looking for `.git` in it
+  could keep Hyper busy for minutes.
 - The search for `.git` stops at the home folder also when that is a link.
 - On Windows, a `\\server\share` path in a shell's report is no longer looked
   up. Not tested on Windows.
