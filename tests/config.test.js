@@ -169,3 +169,7 @@ test('a new palette is handed out in the order the projects were first opened', 
   assert.equal(await window.focus(first), expected[2]);
   assert.equal(await window.focus(second), expected[1]);
 });
+
+test('no CSS for tab bar parts that have no top border to color', () => {
+  assert.doesNotMatch(new Hyper().css, /tabs_title|tabs_borderShim|border-top-color/);
+});

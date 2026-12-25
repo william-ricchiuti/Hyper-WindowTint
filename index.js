@@ -588,10 +588,6 @@ exports.decorateConfig = (config) => {
       inset 0 0 28px -10px ${glow};
     transition: box-shadow 0.25s ease;
   }
-  .hyper_main .tabs_title,
-  .hyper_main .tabs_borderShim {
-    border-top-color: var(--tint-color, transparent) !important;
-  }
   .hyper_main .tab_tab.tab_active {
     background: linear-gradient(180deg, var(--tint-tab-bg, transparent), transparent);
   }
