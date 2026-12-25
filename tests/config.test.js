@@ -129,7 +129,7 @@ test('palette colors work without a # and without a name', async () => {
 });
 
 test('unusable palette entries are skipped with one warning', async () => {
-  const palette = [RGB[0], { name: 'x', hex: 'red' }, null, 'blue', { name: 'y', hex: {} }];
+  const palette = [RGB[0], { name: 'x', hex: 'red' }, null, 'blue', { name: 'y', hex: ['#f00'] }];
   const { hyper, window, roots } = setUp({ palette });
   hyper.decoratedConfig();
   await hyper.saveConfig({ palette, borderWidth: 1 });
@@ -138,12 +138,13 @@ test('unusable palette entries are skipped with one warning', async () => {
   assert.deepEqual(await colorsOf(window, roots.slice(0, 2)), ['#ef4444', '#ef4444']);
 });
 
-// Red, green and blue are equally far apart, so the second pick is a tie.
-// Recorded from the code of 0.3.10 with these three as its palette.
+// The greens have the same hue, so after red they are equally far away.
+// Recorded from the code of 0.3.10 with these colors as its palette.
 test('ties between equally distant colors are settled as in 0.3.10', async () => {
-  const palette = [{ name: 'red', hex: '#ff0000' }, { name: 'green', hex: '#00ff00' },
-    { name: 'blue', hex: '#0000ff' }];
-  const recorded = { a: 'red green blue', b: 'green blue red', c: 'blue red green', d: 'green blue red' };
+  const palette = ['ff0000', '00ff00', '00cc00', '009900', '006600', '003300']
+    .map((hex) => ({ name: hex, hex }));
+  const recorded = { a: 'ff0000 00cc00 009900', b: '00ff00 ff0000 006600',
+    c: '00cc00 ff0000 003300', d: '00ff00 ff0000 00cc00' };
   for (const letter of Object.keys(recorded)) {
     const machine = new Machine();
     const folders = [0, 1, 2].map((i) => `/Users/will/code/${letter}${i}`);
@@ -155,6 +156,18 @@ test('ties between equally distant colors are settled as in 0.3.10', async () =>
       names.push(JSON.parse(window.name));
     }
     assert.equal(names.join(' '), recorded[letter]);
+  }
+});
+
+test('new projects get a color after changing to a smaller palette', async () => {
+  const { hyper, window, roots } = setUp(undefined, 30);
+  const uid = await window.tab(roots[0]);
+  for (let i = 1; i < 12; i++) await window.cd(uid, roots[i]);
+  await hyper.saveConfig({ palette: RGB });
+  for (let i = 12; i < 30; i++) {
+    const before = window.color;
+    assert.notEqual(await window.cd(uid, roots[i]), before);
+    assert.ok(RGB.some((c) => c.hex === window.color));
   }
 });
 

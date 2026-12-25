@@ -130,6 +130,36 @@ for (const others of [0, 1, 4, 10]) {
   });
 }
 
+test('a color counts as used until its tab leaves or closes', async () => {
+  for (const leave of ['cd', 'close']) {
+    const { machine, window } = setUp();
+    const folder = (i) => `/Users/will/walk/p${i}`;
+    for (let i = 0; i < 40; i++) machine.gitInit(folder(i));
+    const [quiet, busy] = await open(window, [folder(0), folder(1)]);
+    for (let i = 2; i < 20; i++) await window.cd(busy, folder(i));
+    const color = await window.focus(quiet);
+    if (leave === 'cd') {
+      await window.cd(quiet, folder(30));
+    } else {
+      await window.exitTab(quiet);
+      await window.tab(folder(30));
+    }
+    assert.notEqual(window.color, color, leave);
+  }
+});
+
+test('a tab closed before its folder was looked up uses no color up', async () => {
+  const { machine, window, roots } = setUp();
+  machine.delays.set(roots[15], 20);
+  await window.exitTab(window.openTab(roots[15]));
+  await sleep(80);
+  await settle();
+  const uids = await open(window, roots.slice(0, 12));
+  const fresh = setUp();
+  const expected = await look(fresh.window, await open(fresh.window, roots.slice(0, 12)));
+  assert.deepEqual(await look(window, uids), expected);
+});
+
 test('with one free color, a tab keeps it rather than copy another open tab', async () => {
   const { window, roots } = setUp();
   const uids = await open(window, roots.slice(0, 12));

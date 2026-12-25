@@ -75,6 +75,14 @@ test('this computer is recognized under its other names', async () => {
   assert.equal(await window.report(uid, `file://dhcp-12.office.example${CODE}/b`), other);
 });
 
+test('a shell from before the computer got a new name is still local', async () => {
+  const { machine, window } = setUp();
+  const expected = await tabColor(window, `${CODE}/a`);
+  const uid = await window.tab(`${CODE}/b`);
+  machine.hostname = 'dhcp-12.office.example';
+  assert.equal(await window.report(uid, `file://Mac.local${CODE}/a`), expected);
+});
+
 test('IP addresses are compared whole', async () => {
   const { window } = setUp({ hostname: '192.168.1.9' });
   const local = await tabColor(window, `${CODE}/a`);
@@ -94,6 +102,15 @@ test('a slow folder does not overrule the one entered after it', async () => {
   await sleep(120);
   await settle();
   assert.equal(window.color, expected);
+});
+
+test('reports of one slow folder share a single lookup', async () => {
+  const { machine, window } = setUp();
+  const uid = await window.tab(`${CODE}/a`);
+  machine.delays.set(`${CODE}/b`, 20);
+  machine.touched.length = 0;
+  for (let i = 0; i < 5; i++) await window.cd(uid, `${CODE}/b`);
+  assert.equal(machine.touched.filter((p) => p === `${CODE}/b`).length, 1);
 });
 
 test('git init is noticed in a folder visited before', async () => {
