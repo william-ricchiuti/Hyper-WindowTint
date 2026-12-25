@@ -90,3 +90,82 @@ test('a palette name with quotes stays one CSS string', async () => {
   await window.tab(roots[0]);
   assert.equal(window.name, '"my \\"best\\" \\\\ red"');
 });
+
+test('borderWidth takes a number or a CSS length', () => {
+  const width = (borderWidth) => /inset 0 0 0 (.*) var\(--tint-color/.exec(
+    new Hyper({ windowTint: { borderWidth } }).css)[1];
+  assert.equal(width(5), '5px');
+  assert.equal(width(0), '0px');
+  assert.equal(width('0'), '0px');
+  assert.equal(width('3'), '3px');
+  assert.equal(width(1.5), '1.5px');
+  assert.equal(width(' 2px '), '2px');
+  assert.equal(width('.2em'), '.2em');
+  assert.equal(width('calc(1px + 0.1em)'), 'calc(1px + 0.1em)');
+  for (const bad of ['', 'thick', '-1px', -1, NaN, Infinity, null, true, '3 px',
+    '3px red, inset 0 0 0 9px', '3px; color: red', 'calc(1px)} body {color: red', 'var(--x;)']) {
+    assert.equal(width(bad), '3px', String(bad));
+  }
+});
+
+test('three-digit colors work, eight-digit colors keep their alpha on the border only', async () => {
+  const short = setUp({ palette: [{ name: 'red', hex: '#f0a' }] });
+  await short.window.tab(short.roots[0]);
+  assert.equal(short.window.vars['--tint-color'], '#ff00aa');
+  assert.equal(short.window.vars['--tint-tab-bg'], '#ff00aa22');
+
+  const long = setUp({ palette: [{ name: 'red', hex: '#ff00aacc' }] });
+  await long.window.tab(long.roots[0]);
+  assert.equal(long.window.vars['--tint-color'], '#ff00aacc');
+  assert.equal(long.window.vars['--tint-tab-bg'], '#ff00aa22');
+});
+
+test('palette colors work without a # and without a name', async () => {
+  const { hyper, window, roots } = setUp({ palette: [{ hex: 'f0a' }] });
+  await window.tab(roots[0]);
+  assert.equal(window.color, '#ff00aa');
+  assert.equal(window.name, '"#ff00aa"');
+  assert.deepEqual(hyper.warnings, []);
+});
+
+test('unusable palette entries are skipped with one warning', async () => {
+  const palette = [RGB[0], { name: 'x', hex: 'red' }, null, 'blue', { name: 'y', hex: {} }];
+  const { hyper, window, roots } = setUp({ palette });
+  hyper.decoratedConfig();
+  await hyper.saveConfig({ palette, borderWidth: 1 });
+  assert.equal(hyper.warnings.length, 1);
+  assert.match(hyper.warnings[0], /^hyper-windowtint: .* 2, 3, 4, 5$/);
+  assert.deepEqual(await colorsOf(window, roots.slice(0, 2)), ['#ef4444', '#ef4444']);
+});
+
+// Red, green and blue are equally far apart, so the second pick is a tie.
+// Recorded from the code of 0.3.10 with these three as its palette.
+test('ties between equally distant colors are settled as in 0.3.10', async () => {
+  const palette = [{ name: 'red', hex: '#ff0000' }, { name: 'green', hex: '#00ff00' },
+    { name: 'blue', hex: '#0000ff' }];
+  const recorded = { a: 'red green blue', b: 'green blue red', c: 'blue red green', d: 'green blue red' };
+  for (const letter of Object.keys(recorded)) {
+    const machine = new Machine();
+    const folders = [0, 1, 2].map((i) => `/Users/will/code/${letter}${i}`);
+    machine.gitInit(...folders);
+    const window = new Hyper({ machine, windowTint: { palette } }).window();
+    const names = [];
+    for (const folder of folders) {
+      await window.tab(folder);
+      names.push(JSON.parse(window.name));
+    }
+    assert.equal(names.join(' '), recorded[letter]);
+  }
+});
+
+test('a new palette is handed out in the order the projects were first opened', async () => {
+  const { hyper, window, roots } = setUp(undefined);
+  const first = await window.tab(roots[0]);
+  const second = await window.tab(roots[1]);
+  await window.cd(first, roots[2]); // the first tab now has the newest project
+  await hyper.saveConfig({ palette: RGB });
+  const fresh = setUp({ palette: RGB });
+  const expected = await colorsOf(fresh.window, roots.slice(0, 3));
+  assert.equal(await window.focus(first), expected[2]);
+  assert.equal(await window.focus(second), expected[1]);
+});

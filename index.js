@@ -67,20 +67,54 @@ function withAlpha(hex, alpha) {
 // ---------------------------------------------------------------------------
 // User config
 // ---------------------------------------------------------------------------
+const DEFAULT_BORDER_WIDTH = '3px';
+
+// The width goes straight into the CSS, where one bad value would drop the
+// border and the glow without a word. Take a number of pixels, a length or a
+// function like calc(), and use the default for anything else.
+function readBorderWidth(value) {
+  const text = typeof value === 'number' ? String(value) : value;
+  if (typeof text !== 'string') return DEFAULT_BORDER_WIDTH;
+  const width = text.trim();
+  if (/^(\d+\.?\d*|\.\d+)$/.test(width)) return `${width}px`;
+  if (/^(\d+\.?\d*|\.\d+)(px|r?em|ch|ex|pt|pc|in|cm|mm|vw|vh|vmin|vmax)$/i.test(width)) return width;
+  if (/^(calc|min|max|clamp|var)\([^;{}]*\)$/i.test(width)) return width;
+  return DEFAULT_BORDER_WIDTH;
+}
+
+// `#` is optional, `#rgb` becomes `#rrggbb`, and a color without a name goes
+// by its hex. Entries without a usable color are skipped, with one warning.
+// Hyper reads the config many times, so don't repeat the same warning.
+let lastWarning = '';
+
+function readPalette(value) {
+  if (!Array.isArray(value)) return DEFAULT_PALETTE;
+  const palette = [];
+  const skipped = [];
+  value.forEach((item, i) => {
+    const match = item && typeof item.hex === 'string' && /^#?([0-9a-f]{3}|[0-9a-f]{6}|[0-9a-f]{8})$/i.exec(item.hex);
+    if (!match) {
+      skipped.push(i + 1);
+      return;
+    }
+    const digits = match[1].length === 3 ? match[1].replace(/./g, '$&$&') : match[1];
+    const hex = `#${digits}`;
+    const named = typeof item.name === 'string' && item.name.trim();
+    palette.push({ name: named ? item.name : hex, hex });
+  });
+  const warning = skipped.length
+    ? `hyper-windowtint: skipped palette entries without a usable hex color: number ${skipped.join(', ')}`
+    : '';
+  if (warning && warning !== lastWarning) console.warn(warning);
+  lastWarning = warning;
+  return palette.length ? palette : DEFAULT_PALETTE;
+}
+
 function readUserConfig(config) {
   const u = (config && config.windowTint) || {};
-  const palette = Array.isArray(u.palette)
-    ? u.palette.filter((item) => (
-      item &&
-      typeof item.name === 'string' &&
-      item.name.trim().length > 0 &&
-      typeof item.hex === 'string' &&
-      /^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$/.test(item.hex)
-    ))
-    : DEFAULT_PALETTE;
   return {
-    palette: palette.length ? palette : DEFAULT_PALETTE,
-    borderWidth: typeof u.borderWidth === 'string' ? u.borderWidth : '3px',
+    palette: readPalette(u.palette),
+    borderWidth: readBorderWidth(u.borderWidth),
     showBadge: u.showBadge === true,
     glow: u.glow !== false,
   };
@@ -545,13 +579,12 @@ exports.decorateConfig = (config) => {
   // content-height (~2px) and the entire terminal disappears. The badge
   // pseudo-element below stays inside `.hyper_main`'s fixed positioning
   // context, so `position: absolute` on the badge still anchors correctly.
-  const borderWidth = userOpts.borderWidth || '3px';
   const glow = userOpts.glow ? 'var(--tint-glow, transparent)' : 'transparent';
   const css = `
   /* hyper-windowtint */
   .hyper_main {
     box-shadow:
-      inset 0 0 0 ${borderWidth} var(--tint-color, transparent),
+      inset 0 0 0 ${userOpts.borderWidth} var(--tint-color, transparent),
       inset 0 0 28px -10px ${glow};
     transition: box-shadow 0.25s ease;
   }

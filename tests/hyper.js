@@ -265,7 +265,9 @@ class Hyper {
     if (windowTint !== undefined) this.config.windowTint = windowTint;
     this.windows = [];
     this.nextWindow = 0;
-    this.context = machine.process();
+    this.warnings = [];
+    const warn = (message) => this.warnings.push(message);
+    this.context = machine.process({ console: { ...console, warn } });
     this.main = machine.load(this.context, source);
     this.decoratedConfig();
   }
