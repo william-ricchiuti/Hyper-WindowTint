@@ -101,8 +101,9 @@ function mainState() {
     globalThis[STATE_KEY] = {
       palette: DEFAULT_PALETTE,
       slots: new Map(), // project → index into the palette
-      tabs: new Map(), // session uid → { project }
+      tabs: new Map(), // session uid → { project, request }
       windows: new Set(),
+      hostnames: new Set(), // names this computer has had, see below
     };
   }
   return globalThis[STATE_KEY];
@@ -129,64 +130,84 @@ function forgetClosedTabs() {
   Array.from(tabs.keys()).forEach((uid) => { if (!open.has(uid)) tabs.delete(uid); });
 }
 
-// cwd → resolved project root (walk up to .git, else cwd itself). Cached so
-// repeat sessions in the same tree don't redo the fs walk.
-const projectRootCache = new Map();
-const projectRootPromises = new Map();
+function withoutEndSlash(folder) {
+  return folder.replace(/(.)\/+$/, '$1');
+}
 
-async function resolveProjectRootAsync(cwd) {
-  if (!cwd) return cwd;
-  if (projectRootCache.has(cwd)) return projectRootCache.get(cwd);
-  if (projectRootPromises.has(cwd)) return projectRootPromises.get(cwd);
-
-  const promise = (async () => {
-    let root = cwd;
-    let cacheKey = cwd;
-    try {
-      const path = require('path');
-      const fs = require('fs');
-      let dir = cwd;
-      try {
-        dir = await fs.promises.realpath(cwd);
-        cacheKey = dir;
-      } catch (e) {
-        // Fall back to the provided cwd if realpath fails.
-      }
-      if (projectRootCache.has(cacheKey)) {
-        const cachedRoot = projectRootCache.get(cacheKey);
-        projectRootCache.set(cwd, cachedRoot);
-        return cachedRoot;
-      }
-
-      const os = require('os');
-      const home = (typeof os.homedir === 'function' ? os.homedir() : null) || process.env.HOME || null;
-      const stop = home ? home.replace(/\/+$/, '') : null;
-      let prev = null;
-      while (dir && dir !== prev) {
-        try {
-          await fs.promises.access(path.join(dir, '.git'));
-          root = dir;
-          break;
-        } catch (e) { /* keep walking */ }
-        if (stop && dir === stop) break;
-        prev = dir;
-        dir = path.dirname(dir);
-      }
-    } catch (e) {
-      // If require or fs access fails, fall back to the raw cwd.
-    }
-
-    projectRootCache.set(cwd, root);
-    projectRootCache.set(cacheKey, root);
-    return root;
-  })();
-
-  projectRootPromises.set(cwd, promise);
-  try {
-    return await promise;
-  } finally {
-    projectRootPromises.delete(cwd);
+// The nearest folder with a `.git` (a folder, or a file in a worktree or
+// submodule), or the folder itself. Looks no higher than the home folder.
+// Nothing is remembered between lookups, so `git init` and `git clone` are
+// noticed at the next report.
+async function findProject(folder) {
+  const { access, realpath } = require('fs').promises;
+  const path = require('path');
+  const homedir = require('os').homedir();
+  const start = await realpath(folder).catch(() => withoutEndSlash(folder));
+  const home = await realpath(homedir).catch(() => homedir);
+  let dir = start;
+  for (;;) {
+    const isRepo = await access(path.join(dir, '.git')).then(() => true, () => false);
+    if (isRepo) return dir;
+    const parent = path.dirname(dir);
+    if (dir === home || dir === parent) return start;
+    dir = parent;
   }
+}
+
+// Shells may report the same folder at every prompt. Share a lookup that is
+// still running, so a slow disk doesn't get a new one each time.
+const lookups = new Map();
+
+function projectOf(folder) {
+  if (!lookups.has(folder)) {
+    lookups.set(folder, findProject(folder).finally(() => lookups.delete(folder)));
+  }
+  return lookups.get(folder);
+}
+
+// Computer names are compared by their first part, because the same Mac can
+// call itself `Mac.local` in one place and `Mac.lan` in another. A Mac's name
+// can also change with the network while old shells keep reporting the one
+// they started with, so remember every name this computer had when a tab was
+// opened.
+function rememberHostname() {
+  const { hostnames } = mainState();
+  hostnames.add(firstPart(require('os').hostname()));
+  return hostnames;
+}
+
+function firstPart(hostname) {
+  const name = hostname.toLowerCase();
+  return /^[\d.]+$/.test(name) ? name : name.split('.')[0]; // an IP address stays whole
+}
+
+// An OSC 7 report looks like `file://hostname/path`. Returns the project, a
+// promise of it, or null for a report we can't use.
+function projectFromReport(report) {
+  const match = /^file:\/\/([^/]*)(\/.*)$/is.exec(report);
+  if (!match) return null;
+  const host = firstPart(match[1]);
+  let folder = match[2];
+  // Paths should be percent-encoded, but many shell snippets send them raw,
+  // and `100%` can't be decoded. Not using `new URL` for the same reason: it
+  // cuts a raw path at `#` or `?`.
+  try { folder = decodeURIComponent(folder); } catch (e) { /* it was raw */ }
+
+  // Over ssh the report names the other computer. Its folders are not on
+  // this disk, so never look them up here: each one is its own project, and
+  // never the same as a local folder with the same path.
+  const local = ['', 'localhost', '127.0.0.1', '[::1]'].includes(host);
+  if (!local && !rememberHostname().has(host)) {
+    return `ssh://${match[1].toLowerCase()}${withoutEndSlash(folder)}`;
+  }
+
+  if (process.platform === 'win32') {
+    folder = folder.replace(/^\/([a-z]:)/i, '$1');
+    // `\\server\share` would make Windows contact that server. Anything a
+    // terminal displays can contain a report, so don't.
+    if (/^[\\/]{2}/.test(folder)) return null;
+  }
+  return projectOf(folder);
 }
 
 function hexToHue(hex) {
@@ -279,11 +300,17 @@ function sendAllColors(win) {
   tabsIn(win).forEach(sendColor);
 }
 
-async function tintTab(uid, cwd) {
+// `project` may still be a promise. A later request for the same tab wins,
+// also when an earlier one on a slow disk finishes last.
+async function tintTab(uid, project) {
   const { tabs } = mainState();
-  const tab = tabs.get(uid) || {};
+  const tab = tabs.get(uid) || { request: 0 };
   tabs.set(uid, tab);
-  tab.project = (await resolveProjectRootAsync(cwd)) || null;
+  tab.request += 1;
+  const { request } = tab;
+  const found = await Promise.resolve(project).catch(() => null);
+  if (tab.request !== request) return;
+  tab.project = found || null;
   forgetClosedTabs();
   if (tabs.has(uid)) sendColor(uid);
 }
@@ -303,7 +330,13 @@ function setPalette(palette) {
 }
 
 exports.decorateSessionOptions = (options) => {
-  if (options && options.uid) tintTab(options.uid, options.cwd).catch(() => {});
+  try {
+    if (options && options.uid) {
+      rememberHostname();
+      const { uid, cwd } = options;
+      tintTab(uid, cwd && projectOf(cwd)).catch(() => {});
+    }
+  } catch (e) { /* never stop a tab from opening over a tint */ }
   return options;
 };
 
@@ -316,7 +349,10 @@ exports.onWindow = (win) => {
     mainState().windows.add(win);
     const listeners = {
       'windowtint:cwd-change': (payload) => {
-        if (payload && payload.uid && payload.cwd) tintTab(payload.uid, payload.cwd).catch(() => {});
+        try {
+          const project = projectFromReport(payload.report);
+          if (project) tintTab(payload.uid, project).catch(() => {});
+        } catch (e) { /* only a tint */ }
       },
       'windowtint:sync': () => {
         try { sendAllColors(win); } catch (e) { /* only a tint */ }
@@ -399,47 +435,13 @@ exports.onRendererUnload = () => {
   colorListener = null;
 };
 
-function parseOsc7Cwd(value) {
-  if (!value || typeof value !== 'string') return null;
-  try {
-    const url = new URL(value);
-    if (url.protocol !== 'file:') return null;
-    let pathname = decodeURIComponent(url.pathname || '');
-    // Guard `process`: with Electron contextIsolation the renderer may not
-    // have a `process` global. Without the guard this throws a ReferenceError
-    // and we silently fail to update on cwd change.
-    const isWin32 =
-      typeof process !== 'undefined' && process && process.platform === 'win32';
-    if (isWin32 && /^\/[a-zA-Z]:\//.test(pathname)) {
-      pathname = pathname.slice(1);
-    }
-    return pathname || null;
-  } catch (e) {
-    return null;
-  }
-}
-
-function sendCwdChange(uid, cwd) {
-  if (
-    !uid ||
-    !cwd ||
-    typeof window === 'undefined' ||
-    !window.rpc ||
-    typeof window.rpc.emit !== 'function'
-  ) {
-    return;
-  }
-  try {
-    window.rpc.emit('windowtint:cwd-change', { uid, cwd });
-  } catch (e) { /* swallow */ }
-}
-
 function installOsc7Handler(uid, term) {
   try {
     if (!uid || !term || !term.parser || typeof term.parser.registerOscHandler !== 'function') return null;
-    return term.parser.registerOscHandler(7, (value) => {
-      const cwd = parseOsc7Cwd(value);
-      if (cwd) sendCwdChange(uid, cwd);
+    return term.parser.registerOscHandler(7, (report) => {
+      try {
+        window.rpc.emit('windowtint:cwd-change', { uid, report });
+      } catch (e) { /* only a tint */ }
       return true;
     });
   } catch (e) {
