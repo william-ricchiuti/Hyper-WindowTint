@@ -37,6 +37,6 @@
   "license": "MIT",
   "author": "William Ricchiuti",
   "engines": {
-    "hyper": ">=3.0.0"
+    "hyper": ">=3.1.0"
   }
 }
