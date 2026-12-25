@@ -3,27 +3,25 @@
 /**
  * hyper-windowtint
  *
- * Assigns each Hyper project group an ephemeral random color from a curated
- * 12-color palette, then paints the window border, the tab bar's top line,
- * and the active tab's background gradient in that color. Optionally shows
- * the color's name in the top-right corner (`config.windowTint.showBadge`).
+ * Gives each project folder a color from a 12-color palette and paints the
+ * window border and the active tab's background in the color of the project
+ * the active tab is in. Optionally shows the color's name in the top-right
+ * corner (`config.windowTint.showBadge`).
  *
- * Groups sessions by the project root of the session's cwd, walking up to
- * the nearest `.git` directory or file; if none, the raw cwd is the group.
- * Each project root gets a random seed for the current Hyper main-process
- * lifetime — seeds prefer palette slots not already in use by other open
- * projects, so the first 12 distinct projects get 12 distinct colors.
- * Restarting Hyper reassigns colors. Falls back to session UID if cwd
- * resolution fails entirely.
+ * A project is the nearest folder with a `.git`, looking upward from the
+ * tab's folder; without one, the folder itself is the project.
  *
- * This module is loaded in BOTH Hyper processes. decorateSessionOptions /
- * onWindow / onUnload run in main; decorateConfig / middleware / decorateTerm
- * / onRendererUnload run in renderer. The two sides communicate via
- * win.rpc — we piggyback a `windowtint:session-seed` event onto the normal
- * `session add` rpc emit so the renderer has the project-group seed before
- * SESSION_ADD reaches the Redux store (no uid→project color flicker).
- * Renderer-side OSC 7 handling updates the seed when a tab changes
- * directories.
+ * Hyper loads this file twice: once in its main process and once in every
+ * window (the renderer). The two copies share no variables. They talk with
+ * messages over `rpc`:
+ *
+ *   main -> window   windowtint:color       this tab has this color
+ *   window -> main   windowtint:cwd-change  this tab's shell changed folder
+ *   window -> main   windowtint:sync        send me all my tabs' colors again
+ *
+ * The main process picks every color, because only it sees the user's
+ * palette (Hyper calls decorateConfig there and nowhere else) and all
+ * windows at once. The window only paints what it is told.
  */
 
 // ---------------------------------------------------------------------------
@@ -45,7 +43,7 @@ const DEFAULT_PALETTE = [
 ];
 
 // ---------------------------------------------------------------------------
-// Seed hash → palette index (FNV-1a, no native deps).
+// Text → palette index (FNV-1a, no native deps).
 // ---------------------------------------------------------------------------
 function hashToIndex(str, mod) {
   let h = 2166136261;
@@ -54,14 +52,6 @@ function hashToIndex(str, mod) {
     h = Math.imul(h, 16777619);
   }
   return Math.abs(h) % mod;
-}
-
-function pickColor(seed, palette) {
-  return palette[hashToIndex(String(seed || 'default'), palette.length)];
-}
-
-function colorForSeed(seed) {
-  return pickColor(seed, userOpts.palette);
 }
 
 // Normalize a possibly-8-digit hex (#RRGGBBAA) to #RRGGBB and append an
@@ -75,15 +65,8 @@ function withAlpha(hex, alpha) {
 }
 
 // ---------------------------------------------------------------------------
-// User config (read at decorateConfig time, captured in module scope).
+// User config
 // ---------------------------------------------------------------------------
-let userOpts = {
-  palette: DEFAULT_PALETTE,
-  borderWidth: '3px',
-  showBadge: false,
-  glow: true,
-};
-
 function readUserConfig(config) {
   const u = (config && config.windowTint) || {};
   const palette = Array.isArray(u.palette)
@@ -106,47 +89,50 @@ function readUserConfig(config) {
 // ===========================================================================
 // MAIN-PROCESS SECTION
 // ===========================================================================
-// decorateSessionOptions, onWindow, onUnload are only invoked in main.
-// Module-scope maps declared here live in the main process when populated
-// from main-side hooks.
-// ===========================================================================
+
+// Hyper loads this file again after every plugin update, even when nothing
+// changed. The state lives on `globalThis` so projects keep their colors when
+// that happens. It holds data only: a function in here would keep the old
+// copy of the plugin alive.
+const STATE_KEY = Symbol.for('hyper-windowtint.main.v1');
+
+function mainState() {
+  if (!globalThis[STATE_KEY]) {
+    globalThis[STATE_KEY] = {
+      palette: DEFAULT_PALETTE,
+      slots: new Map(), // project → index into the palette
+      tabs: new Map(), // session uid → { project }
+      windows: new Set(),
+    };
+  }
+  return globalThis[STATE_KEY];
+}
+
+function openWindows() {
+  const { windows } = mainState();
+  windows.forEach((win) => { if (win.isDestroyed()) windows.delete(win); });
+  return Array.from(windows);
+}
+
+// `win.sessions` is Hyper's own list of the window's open tabs. Asking it is
+// safer than counting `session exit` messages, because Hyper sends none when
+// a whole window closes. If a Hyper version has no such list, treat every tab
+// we know of as open and let each window ignore the ones it doesn't have.
+function tabsIn(win) {
+  return Array.from((win.sessions || mainState().tabs).keys());
+}
+
+function forgetClosedTabs() {
+  const { tabs } = mainState();
+  const open = new Set();
+  openWindows().forEach((win) => tabsIn(win).forEach((uid) => open.add(uid)));
+  Array.from(tabs.keys()).forEach((uid) => { if (!open.has(uid)) tabs.delete(uid); });
+}
 
 // cwd → resolved project root (walk up to .git, else cwd itself). Cached so
 // repeat sessions in the same tree don't redo the fs walk.
 const projectRootCache = new Map();
 const projectRootPromises = new Map();
-
-// project root → ephemeral random seed. This intentionally does not persist
-// across Hyper restarts; it only keeps same-project terminals matched while
-// the app is running.
-const projectSeedCache = new Map();
-
-// uid → seed, populated in decorateSessionOptions, drained when the
-// matching `session add` rpc emit fires for that uid in onWindow's wrap.
-const pendingSeeds = new Map();
-const pendingSeedTimers = new Map();
-const tintedWindows = new Set();
-
-const PENDING_SEED_TTL_MS = 30000;
-
-function deletePendingSeed(uid) {
-  const timer = pendingSeedTimers.get(uid);
-  if (timer) {
-    clearTimeout(timer);
-    pendingSeedTimers.delete(uid);
-  }
-  pendingSeeds.delete(uid);
-}
-
-function setPendingSeed(uid, seed) {
-  deletePendingSeed(uid);
-  pendingSeeds.set(uid, seed);
-  const timer = setTimeout(() => {
-    deletePendingSeed(uid);
-  }, PENDING_SEED_TTL_MS);
-  if (timer && typeof timer.unref === 'function') timer.unref();
-  pendingSeedTimers.set(uid, timer);
-}
 
 async function resolveProjectRootAsync(cwd) {
   if (!cwd) return cwd;
@@ -203,17 +189,6 @@ async function resolveProjectRootAsync(cwd) {
   }
 }
 
-function createRandomSeed(salt) {
-  return `windowtint:${Date.now().toString(36)}:${Math.random().toString(36).slice(2)}${salt != null ? ':' + salt : ''}`;
-}
-
-// Main-process palette-size hint for collision avoidance. The user can
-// override the palette in their renderer-side config, but main can't see
-// that, so we assume the default 12-slot palette here. If a user shrinks
-// their palette, the worst case is that we'll still allocate indices 0–11
-// uniformly — they just won't all be reachable in the renderer.
-const COLLISION_AVOIDANCE_PALETTE_SIZE = DEFAULT_PALETTE.length;
-
 function hexToHue(hex) {
   if (typeof hex !== 'string') return 0;
   const m = hex.match(/^#([0-9a-fA-F]{6})/);
@@ -238,274 +213,190 @@ function hueDistance(a, b) {
   return d;
 }
 
-const DEFAULT_PALETTE_HUES = DEFAULT_PALETTE.map((c) => hexToHue(c.hex));
-
-// Pick the unused palette slot whose hue is farthest from any already-used
-// slot. Returns an index into DEFAULT_PALETTE (0-based). Tie-breaks by hash
-// of the root for per-root stability.
-function pickDiverseIndex(root, usedIndices) {
-  const n = COLLISION_AVOIDANCE_PALETTE_SIZE;
-  if (usedIndices.size === 0 || usedIndices.size >= n) {
-    return hashToIndex(`pick:${root}`, n);
+// Pick the unused slot whose hue is farthest from every used one. The first
+// project, and any project that comes when every color is in use, gets the
+// slot its path hashes to. The same projects opened in the same order
+// therefore always get the same colors. The `pick:` and `tie:` prefixes are
+// part of that: changing them changes everyone's colors.
+function pickSlot(project, used, palette) {
+  if (used.size === 0 || used.size >= palette.length) {
+    return hashToIndex(`pick:${project}`, palette.length);
   }
-  let bestScore = -1;
+  const hues = palette.map((color) => hexToHue(color.hex));
+  let bestDistance = -1;
   let best = [];
-  for (let i = 0; i < n; i++) {
-    if (usedIndices.has(i)) continue;
-    let minD = 360;
-    usedIndices.forEach((u) => {
-      const d = hueDistance(DEFAULT_PALETTE_HUES[i], DEFAULT_PALETTE_HUES[u]);
-      if (d < minD) minD = d;
-    });
-    if (minD > bestScore) {
-      bestScore = minD;
-      best = [i];
-    } else if (minD === bestScore) {
-      best.push(i);
+  hues.forEach((hue, slot) => {
+    if (used.has(slot)) return;
+    const distance = Math.min(...Array.from(used, (other) => hueDistance(hue, hues[other])));
+    if (distance > bestDistance) {
+      bestDistance = distance;
+      best = [];
     }
-  }
-  if (best.length === 0) return hashToIndex(`pick:${root}`, n);
-  return best[hashToIndex(`tie:${root}`, best.length)];
-}
-
-// Produce a seed string whose FNV-1a (mod paletteSize) lands on targetIndex.
-// Brute-force iteration over a salt is fast — expected ~paletteSize attempts.
-function seedForIndex(root, targetIndex) {
-  const n = COLLISION_AVOIDANCE_PALETTE_SIZE;
-  for (let i = 0; i < 200; i++) {
-    const candidate = createRandomSeed(i);
-    if (hashToIndex(candidate, n) === targetIndex) return candidate;
-  }
-  // Deterministic fallback: bake the target into a stable seed and verify.
-  for (let i = 0; i < 200; i++) {
-    const candidate = `windowtint:stable:${targetIndex}:${i}:${root}`;
-    if (hashToIndex(candidate, n) === targetIndex) return candidate;
-  }
-  // Give up and accept whatever hash falls out — should never reach here.
-  return createRandomSeed();
-}
-
-function seedForProjectRoot(root) {
-  if (!root) return root;
-  if (projectSeedCache.has(root)) return projectSeedCache.get(root);
-
-  const paletteSize = COLLISION_AVOIDANCE_PALETTE_SIZE;
-  const usedIndices = new Set();
-  projectSeedCache.forEach((existingSeed) => {
-    usedIndices.add(hashToIndex(existingSeed, paletteSize));
+    if (distance === bestDistance) best.push(slot);
   });
+  return best[hashToIndex(`tie:${project}`, best.length)];
+}
 
-  const targetIndex = pickDiverseIndex(root, usedIndices);
-  const seed = seedForIndex(root, targetIndex);
+// A project keeps its slot after its last tab closes, so reopening it brings
+// the same color back. Only when every color has been handed out does a new
+// project take one from a project with no open tab.
+function slotForProject(project) {
+  const { palette, slots, tabs } = mainState();
+  if (slots.has(project)) return slots.get(project);
 
-  projectSeedCache.set(root, seed);
-  return seed;
+  let used = new Set(slots.values());
+  if (used.size < palette.length) {
+    slots.set(project, pickSlot(project, used, palette));
+    return slots.get(project);
+  }
+
+  forgetClosedTabs();
+  const open = new Set(Array.from(tabs.values(), (tab) => tab.project));
+  used = new Set();
+  slots.forEach((slot, other) => { if (open.has(other)) used.add(slot); });
+  const picked = pickSlot(project, used, palette);
+  slots.forEach((slot, other) => {
+    if (slot === picked && !open.has(other)) slots.delete(other);
+  });
+  slots.set(project, picked);
+  return picked;
+}
+
+function sendColor(uid) {
+  const { palette, tabs } = mainState();
+  const tab = tabs.get(uid);
+  if (tab && tab.project === undefined) return; // still looking; tintTab will send it
+  const project = tab && tab.project;
+  // A tab without a known folder gets a color from its session id.
+  const slot = project ? slotForProject(project) : hashToIndex(uid, palette.length);
+  const { name, hex } = palette[slot];
+  openWindows().forEach((win) => {
+    if (tabsIn(win).includes(uid)) win.rpc.emit('windowtint:color', { uid, name, hex });
+  });
+}
+
+function sendAllColors(win) {
+  tabsIn(win).forEach(sendColor);
+}
+
+async function tintTab(uid, cwd) {
+  const { tabs } = mainState();
+  const tab = tabs.get(uid) || {};
+  tabs.set(uid, tab);
+  tab.project = (await resolveProjectRootAsync(cwd)) || null;
+  forgetClosedTabs();
+  if (tabs.has(uid)) sendColor(uid);
+}
+
+function setPalette(palette) {
+  const state = mainState();
+  if (JSON.stringify(palette) === JSON.stringify(state.palette)) return;
+  state.palette = palette;
+  // Hand out the new colors in the order the projects were first opened, as
+  // a restart would. Wait until Hyper has finished reading the config.
+  const projects = Array.from(state.slots.keys());
+  state.slots.clear();
+  projects.forEach(slotForProject);
+  setImmediate(() => {
+    try { openWindows().forEach(sendAllColors); } catch (e) { /* only a tint */ }
+  });
 }
 
 exports.decorateSessionOptions = (options) => {
-  try {
-    if (options && options.uid && options.cwd) {
-      resolveProjectRootAsync(options.cwd).then((root) => {
-        const seed = seedForProjectRoot(root);
-        if (!seed) return;
-        setPendingSeed(options.uid, seed);
-        broadcastSessionSeed(options.uid, seed);
-      }).catch(() => {});
-    }
-  } catch (e) { /* never break session spawn over a tint lookup */ }
+  if (options && options.uid) tintTab(options.uid, options.cwd).catch(() => {});
   return options;
 };
 
-function broadcastSessionSeed(uid, seed) {
-  tintedWindows.forEach((win) => {
-    try {
-      if (win && win.rpc && typeof win.rpc.emit === 'function') {
-        win.rpc.emit('windowtint:session-seed', { uid, seed });
-      }
-    } catch (e) { /* swallow */ }
-  });
-}
+// The rpc listeners this copy of the plugin has added, per window.
+const mainListeners = new WeakMap();
 
-// Wrap win.rpc.emit once per window so we can inject `windowtint:session-seed`
-// immediately before Hyper's own `session add` reaches the renderer. The
-// per-rpc state object survives plugin reloads, so the persistent wrapper can
-// consume seeds from the newest module instance instead of a stale closure.
 exports.onWindow = (win) => {
   try {
-    if (!win || !win.rpc || typeof win.rpc.emit !== 'function') return;
-    tintedWindows.add(win);
-
-    const state = win.rpc.__windowtint_state__ || {};
-    state.consumeSeed = (uid) => {
-      const seed = pendingSeeds.get(uid);
-      if (seed) deletePendingSeed(uid);
-      return seed;
+    if (!win || !win.rpc || mainListeners.has(win)) return;
+    mainState().windows.add(win);
+    const listeners = {
+      'windowtint:cwd-change': (payload) => {
+        if (payload && payload.uid && payload.cwd) tintTab(payload.uid, payload.cwd).catch(() => {});
+      },
+      'windowtint:sync': () => {
+        try { sendAllColors(win); } catch (e) { /* only a tint */ }
+      },
     };
-    state.resolveCwd = (payload) => {
-      try {
-        if (!payload || !payload.uid || !payload.cwd) return;
-        resolveProjectRootAsync(payload.cwd).then((root) => {
-          const seed = seedForProjectRoot(root);
-          if (seed) win.rpc.emit('windowtint:session-seed', { uid: payload.uid, seed });
-        }).catch(() => {});
-      } catch (e) { /* swallow */ }
-    };
-    win.rpc.__windowtint_state__ = state;
-
-    if (!state.cwdListenerInstalled && typeof win.rpc.on === 'function') {
-      state.cwdListener = (payload) => {
-        const rpcState = win.rpc.__windowtint_state__;
-        if (rpcState && rpcState.resolveCwd) rpcState.resolveCwd(payload);
-      };
-      win.rpc.on('windowtint:cwd-change', state.cwdListener);
-      state.cwdListenerInstalled = true;
-    }
-
-    if (state.wrappedEmit) return;
-    if (win.rpc.emit.__windowtint_wrapped__ && win.rpc.emit.__windowtint_uses_state__) {
-      state.wrappedEmit = win.rpc.emit;
-      return;
-    }
-
-    const originalEmit = win.rpc.emit;
-    const wrappedEmit = function (...args) {
-      const channel = args[0];
-      const payload = args[1];
-      try {
-        if (channel === 'session add' && payload && payload.uid) {
-          const rpcState = win.rpc.__windowtint_state__;
-          const seed = rpcState && rpcState.consumeSeed && rpcState.consumeSeed(payload.uid);
-          if (seed) {
-            Reflect.apply(originalEmit, this, ['windowtint:session-seed', { uid: payload.uid, seed }]);
-          }
-        }
-      } catch (e) { /* swallow — the original emit must still run */ }
-      return Reflect.apply(originalEmit, this, args);
-    };
-    wrappedEmit.__windowtint_wrapped__ = true;
-    wrappedEmit.__windowtint_uses_state__ = true;
-    wrappedEmit.__windowtint_original__ = originalEmit;
-    state.wrappedEmit = wrappedEmit;
-    win.rpc.emit = wrappedEmit;
-  } catch (e) { /* swallow */ }
+    Object.keys(listeners).forEach((event) => win.rpc.on(event, listeners[event]));
+    mainListeners.set(win, listeners);
+  } catch (e) { /* never break a window over a tint */ }
 };
 
-function removeRpcListener(rpc, event, listener) {
-  if (!rpc || !listener) return;
-  // Hyper exposes the listener on `rpc` directly; older shapes used
-  // `rpc.emitter`. Try the documented paths in order and stop at the first
-  // that actually accepts the call.
-  const targets = [
-    [rpc, 'removeListener'],
-    [rpc, 'off'],
-    [rpc.emitter, 'removeListener'],
-    [rpc.emitter, 'off'],
-  ];
-  for (const [target, method] of targets) {
-    if (target && typeof target[method] === 'function') {
-      try { target[method](event, listener); return; } catch (e) { /* try next */ }
-    }
-  }
-}
-
+// Hyper calls this before it loads the plugin again. Remove what belongs to
+// this copy and keep the state.
 exports.onUnload = () => {
   try {
-    tintedWindows.forEach((win) => {
-      try {
-        const state = win && win.rpc && win.rpc.__windowtint_state__;
-        if (state && state.cwdListener && win && win.rpc) {
-          removeRpcListener(win.rpc, 'windowtint:cwd-change', state.cwdListener);
-        }
-        if (state) {
-          state.cwdListener = null;
-          state.cwdListenerInstalled = false;
-          state.resolveCwd = null;
-          if (
-            state.wrappedEmit &&
-            state.wrappedEmit.__windowtint_original__ &&
-            win.rpc &&
-            win.rpc.emit === state.wrappedEmit
-          ) {
-            win.rpc.emit = state.wrappedEmit.__windowtint_original__;
-          }
-          state.wrappedEmit = null;
-          state.consumeSeed = null;
-        }
-      } catch (e) { /* swallow */ }
+    openWindows().forEach((win) => {
+      const listeners = mainListeners.get(win) || {};
+      Object.keys(listeners).forEach((event) => win.rpc.removeListener(event, listeners[event]));
+      mainListeners.delete(win);
     });
-    tintedWindows.clear();
-    projectSeedCache.clear();
-    projectRootPromises.clear();
-    projectRootCache.clear();
-  } catch (e) { /* swallow */ }
+  } catch (e) { /* the old copy is going away anyway */ }
 };
 
 // ===========================================================================
 // RENDERER-PROCESS SECTION
 // ===========================================================================
 
-// uid → seed, populated by the rpc listener installed lazily inside middleware.
-const uidToSeed = new Map();
-let rpcListenerInstalled = false;
-let rpcSeedListener = null;
-let currentSeed = null;
+const tabColors = new Map(); // session uid → { name, hex }
+let colorListener = null;
 
-function applyTint(color, opts) {
-  if (typeof document === 'undefined' || !color) return;
-  const root = document.documentElement;
-  root.style.setProperty('--tint-color', color.hex);
-  root.style.setProperty('--tint-glow', opts.glow ? withAlpha(color.hex, '55') : 'transparent');
-  root.style.setProperty('--tint-tab-bg', withAlpha(color.hex, '22'));
-  root.style.setProperty('--tint-name', `"${color.name}"`);
+// CSS string: quote the name and escape what would end the string early.
+function cssString(text) {
+  return `"${text.replace(/["\\]/g, '\\$&').replace(/\s+/g, ' ')}"`;
 }
 
-function tintForUid(uid) {
-  if (!uid) return;
-  const seed = uidToSeed.get(uid) || uid;
-  if (seed === currentSeed) return;
-  currentSeed = seed;
-  applyTint(colorForSeed(seed), userOpts);
+// Paint the window in the color of this tab. Until the main process has
+// answered for a new tab, the window keeps the color it has.
+function paintTab(uid) {
+  const color = tabColors.get(uid);
+  if (!color) return;
+  const { style } = document.documentElement;
+  style.setProperty('--tint-color', color.hex);
+  style.setProperty('--tint-glow', withAlpha(color.hex, '55'));
+  style.setProperty('--tint-tab-bg', withAlpha(color.hex, '22'));
+  style.setProperty('--tint-name', cssString(color.name));
 }
 
-function setSeedForUid(uid, seed) {
-  uidToSeed.set(uid, seed);
+function activeTab() {
+  const { sessions } = window.store.getState();
+  return sessions && sessions.activeUid;
 }
 
-function installRpcListener(store) {
-  if (rpcListenerInstalled) return;
-  if (typeof window === 'undefined' || !window.rpc || typeof window.rpc.on !== 'function') return;
-  rpcListenerInstalled = true;
-
-  rpcSeedListener = (payload) => {
+function listenForColors() {
+  if (colorListener || typeof window === 'undefined' || !window.rpc || !window.store) return;
+  colorListener = (payload) => {
     try {
-      if (!payload || !payload.uid || !payload.seed) return;
-      setSeedForUid(payload.uid, payload.seed);
-
-      // If the seed arrived after the session was already tinted (race —
-      // shouldn't happen in practice because we emit seed before `session
-      // add`, but cheap insurance), retint the active session now.
-      const state = store.getState();
-      const activeUid = state.sessions && state.sessions.activeUid;
-      if (activeUid === payload.uid) {
-        currentSeed = null; // force re-eval
-        tintForUid(activeUid);
-      }
-    } catch (e) { /* swallow */ }
+      const { uid, name, hex } = payload;
+      tabColors.set(uid, { name, hex });
+      if (uid === activeTab()) paintTab(uid);
+    } catch (e) { /* only a tint */ }
   };
-
-  window.rpc.on('windowtint:session-seed', rpcSeedListener);
+  window.rpc.on('windowtint:color', colorListener);
+  try {
+    window.rpc.emit('windowtint:sync', {});
+  } catch (e) {
+    // A window that is still starting has no tabs to ask about, and its rpc
+    // throws "Not ready".
+  }
 }
+
+// Hyper calls this each time it loads the plugin in a window. After
+// View > Reload the tabs are still open but this copy knows none of their
+// colors, so it asks. In a new window `window.rpc` doesn't exist yet and the
+// middleware below starts the listener instead.
+exports.onRendererWindow = () => {
+  try { listenForColors(); } catch (e) { /* only a tint */ }
+};
 
 exports.onRendererUnload = () => {
-  try {
-    if (rpcSeedListener && typeof window !== 'undefined' && window.rpc) {
-      removeRpcListener(window.rpc, 'windowtint:session-seed', rpcSeedListener);
-    }
-    rpcSeedListener = null;
-    rpcListenerInstalled = false;
-    uidToSeed.clear();
-    currentSeed = null;
-  } catch (e) { /* swallow */ }
+  if (colorListener) window.rpc.removeListener('windowtint:color', colorListener);
+  colorListener = null;
 };
 
 function parseOsc7Cwd(value) {
@@ -628,7 +519,8 @@ exports.decorateTerm = (Term, { React }) => {
 };
 
 exports.decorateConfig = (config) => {
-  userOpts = readUserConfig(config);
+  const userOpts = readUserConfig(config);
+  try { setPalette(userOpts.palette); } catch (e) { /* only a tint */ }
 
   const badgeCSS = userOpts.showBadge ? `
   .hyper_main::after {
@@ -652,12 +544,13 @@ exports.decorateConfig = (config) => {
   // pseudo-element below stays inside `.hyper_main`'s fixed positioning
   // context, so `position: absolute` on the badge still anchors correctly.
   const borderWidth = userOpts.borderWidth || '3px';
+  const glow = userOpts.glow ? 'var(--tint-glow, transparent)' : 'transparent';
   const css = `
-  /* hyper-windowtint v0.3 */
+  /* hyper-windowtint */
   .hyper_main {
     box-shadow:
       inset 0 0 0 ${borderWidth} var(--tint-color, transparent),
-      inset 0 0 28px -10px var(--tint-glow, transparent);
+      inset 0 0 28px -10px ${glow};
     transition: box-shadow 0.25s ease;
   }
   .hyper_main .tabs_title,
@@ -675,38 +568,21 @@ exports.decorateConfig = (config) => {
   });
 };
 
-// No `decorateTab` export in this version. Hyper 3.x's Tab component drops
-// most plugin-injected props (`customChildrenBefore`, `style`, `className`,
-// `borderColor` all observed dropped on this user's build), so per-tab
-// decoration via the documented API doesn't actually paint. The window-level
-// CSS variables set by the middleware already communicate the active
-// project's color via the window border, the active-tab background gradient,
-// and the colored top line in the tab bar — that's enough for now.
-// Per-tab outlines for inactive tabs may come back in a future release using
-// a different mechanism (e.g. a renderer-side DOM observer).
+// There is no `decorateTab` here. Hyper 3.x's Tab component drops most of what
+// plugins add to it (`customChildrenBefore`, `style`, `className` and
+// `borderColor` were all tried), so outlines on inactive tabs would need
+// another way in, such as a DOM observer in the window.
 
-// Redux middleware: re-tint when sessions are added or switched, using the
-// project-group seed if available, falling back to session UID.
-exports.middleware = (store) => (next) => (action) => {
-  installRpcListener(store);
-
+// Redux middleware: repaint when a tab is opened or switched to.
+exports.middleware = () => (next) => (action) => {
   const result = next(action);
-
-  if (
-    action.type === 'SESSION_ADD' ||
-    action.type === 'SESSION_SET_ACTIVE'
-  ) {
-    try {
-      const state = store.getState();
-      const activeUid =
-        (state.sessions && state.sessions.activeUid) ||
-        action.uid ||
-        null;
-      tintForUid(activeUid);
-    } catch (e) {
-      // Decoration only — never crash the terminal over a tint.
+  try {
+    listenForColors();
+    if (action.type === 'SESSION_ADD' || action.type === 'SESSION_SET_ACTIVE') {
+      paintTab(activeTab());
+    } else if (action.type === 'SESSION_PTY_EXIT' || action.type === 'SESSION_USER_EXIT') {
+      tabColors.delete(action.uid);
     }
-  }
-
+  } catch (e) { /* only a tint: never break the terminal */ }
   return result;
 };
