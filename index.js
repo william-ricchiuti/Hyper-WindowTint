@@ -135,6 +135,7 @@ function mainState() {
     globalThis[STATE_KEY] = {
       palette: DEFAULT_PALETTE,
       slots: new Map(), // project → index into the palette
+      recent: new Set(), // slots, the one used longest ago first
       tabs: new Map(), // session uid → { project, request }
       windows: new Set(),
       hostnames: new Set(), // names this computer has had, see below
@@ -161,7 +162,21 @@ function forgetClosedTabs() {
   const { tabs } = mainState();
   const open = new Set();
   openWindows().forEach((win) => tabsIn(win).forEach((uid) => open.add(uid)));
-  Array.from(tabs.keys()).forEach((uid) => { if (!open.has(uid)) tabs.delete(uid); });
+  Array.from(tabs.keys()).forEach((uid) => { if (!open.has(uid)) dropTab(uid); });
+}
+
+function dropTab(uid) {
+  const { tabs } = mainState();
+  markUsed(tabs.get(uid).project);
+  tabs.delete(uid);
+}
+
+// A project's color was in use until now: move its slot to the end of the line.
+function markUsed(project) {
+  const { slots, recent } = mainState();
+  if (!slots.has(project)) return;
+  recent.delete(slots.get(project));
+  recent.add(slots.get(project));
 }
 
 function withoutEndSlash(folder) {
@@ -293,28 +308,29 @@ function pickSlot(project, used, palette) {
 }
 
 // A project keeps its slot after its last tab closes, so reopening it brings
-// the same color back. Only when every color has been handed out does a new
-// project take one from a project with no open tab.
+// the same color back. Once every color has been handed out, a new project
+// takes the slot that no open tab has used for the longest time. So a tab
+// that walks through many projects changes color each time, and going back to
+// the one before still finds its color.
 function slotForProject(project) {
-  const { palette, slots, tabs } = mainState();
+  const { palette, slots, tabs, recent } = mainState();
   if (slots.has(project)) return slots.get(project);
 
-  let used = new Set(slots.values());
-  if (used.size < palette.length) {
-    slots.set(project, pickSlot(project, used, palette));
-    return slots.get(project);
+  const used = new Set(slots.values());
+  let slot;
+  if (used.size === palette.length) {
+    forgetClosedTabs();
+    const open = new Set(Array.from(tabs.values(), (tab) => tab.project));
+    const taken = new Set(Array.from(open, (other) => slots.get(other)));
+    slot = Array.from(recent).find((candidate) => !taken.has(candidate));
+    if (slot !== undefined) {
+      slots.forEach((itsSlot, other) => { if (itsSlot === slot) slots.delete(other); });
+    }
   }
-
-  forgetClosedTabs();
-  const open = new Set(Array.from(tabs.values(), (tab) => tab.project));
-  used = new Set();
-  slots.forEach((slot, other) => { if (open.has(other)) used.add(slot); });
-  const picked = pickSlot(project, used, palette);
-  slots.forEach((slot, other) => {
-    if (slot === picked && !open.has(other)) slots.delete(other);
-  });
-  slots.set(project, picked);
-  return picked;
+  if (slot === undefined) slot = pickSlot(project, used, palette);
+  slots.set(project, slot);
+  markUsed(project);
+  return slot;
 }
 
 function sendColor(uid) {
@@ -344,6 +360,7 @@ async function tintTab(uid, project) {
   const { request } = tab;
   const found = await Promise.resolve(project).catch(() => null);
   if (tab.request !== request) return;
+  markUsed(tab.project);
   tab.project = found || null;
   forgetClosedTabs();
   if (tabs.has(uid)) sendColor(uid);
@@ -357,6 +374,7 @@ function setPalette(palette) {
   // a restart would. Wait until Hyper has finished reading the config.
   const projects = Array.from(state.slots.keys());
   state.slots.clear();
+  state.recent.clear();
   projects.forEach(slotForProject);
   setImmediate(() => {
     try { openWindows().forEach(sendAllColors); } catch (e) { /* only a tint */ }

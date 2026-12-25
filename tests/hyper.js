@@ -20,6 +20,8 @@
  * - lib/utils/plugins.ts, lib/index.tsx: View > Reload calls
  *   onRendererUnload, loads the files again and calls onRendererWindow. The
  *   page, the store and `window.rpc` stay as they were.
+ * - Hyper 4's app/rpc.ts: `rpc` has no `removeListener` of its own, only the
+ *   `emitter` inside it does. `hyper4: true` gives windows that shape.
  * - lib/utils/rpc.ts: `emit` throws "Not ready" until the window has its id.
  */
 
@@ -121,7 +123,9 @@ class HyperWindow {
       setImmediate(() => this.client.emitter.emit(channel, message));
     };
     this.sent = [];
-    this.win = { rpc, sessions: new Map(), isDestroyed: () => this.destroyed };
+    this.emitter = rpc; // where the listeners are, in either shape
+    const rpc4 = { emitter: rpc, on: (...args) => { rpc.on(...args); return rpc4; }, emit: rpc.emit };
+    this.win = { rpc: hyper.hyper4 ? rpc4 : rpc, sessions: new Map(), isDestroyed: () => this.destroyed };
     if (hyper.noSessionsMap) delete this.win.sessions;
     this.sessions = new Map();
 
@@ -199,7 +203,7 @@ class HyperWindow {
 
   close() {
     this.destroyed = true;
-    this.win.rpc.removeAllListeners();
+    this.emitter.removeAllListeners();
     if (this.win.sessions) this.win.sessions.clear();
   }
 
@@ -257,9 +261,10 @@ class HyperWindow {
 
 /** A running Hyper app. */
 class Hyper {
-  constructor({ windowTint, machine = new Machine(), noSessionsMap = false, source = SOURCE } = {}) {
+  constructor({ windowTint, machine = new Machine(), noSessionsMap = false, hyper4 = false, source = SOURCE } = {}) {
     this.machine = machine;
     this.noSessionsMap = noSessionsMap;
+    this.hyper4 = hyper4;
     this.source = source;
     this.config = { css: '/* user css */' };
     if (windowTint !== undefined) this.config.windowTint = windowTint;

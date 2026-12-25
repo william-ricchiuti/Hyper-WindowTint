@@ -2,7 +2,7 @@
 
 const assert = require('node:assert/strict');
 const test = require('node:test');
-const { Hyper, Machine, settle } = require('./hyper');
+const { Hyper, Machine, settle, sleep } = require('./hyper');
 
 function setUp(options) {
   const machine = new Machine();
@@ -55,20 +55,25 @@ test('a custom palette survives a plugin update and a reload', async () => {
   assert.deepEqual(await look(window, uids), before);
 });
 
-test('updates do not pile up listeners', async () => {
-  const { hyper, window, roots } = setUp();
-  await window.tab(roots[0]);
-  for (let i = 0; i < 3; i++) {
-    await hyper.updatePlugins();
-    await window.reload();
-  }
-  window.win.rpc.eventNames().forEach((event) => {
-    assert.equal(window.win.rpc.listenerCount(event), 1, `main: ${String(event)}`);
+for (const hyper4 of [false]) {
+  test(`updates do not pile up listeners, Hyper ${hyper4 ? 4 : 3}`, async () => {
+    const { hyper, window, roots } = setUp({ hyper4 });
+    const uid = await window.tab(roots[0]);
+    for (let i = 0; i < 3; i++) {
+      await hyper.updatePlugins();
+      await window.reload();
+    }
+    hyper.main.onWindow(window.win); // a second call for the same window
+    for (const [side, emitter] of [['main', window.emitter], ['window', window.client.emitter]]) {
+      assert.ok(emitter.eventNames().length > 0);
+      emitter.eventNames().forEach((event) => {
+        assert.equal(emitter.listenerCount(event), 1, `${side}: ${String(event)}`);
+      });
+    }
+    const before = window.color;
+    assert.notEqual(await window.cd(uid, roots[1]), before);
   });
-  window.client.emitter.eventNames().forEach((event) => {
-    assert.equal(window.client.emitter.listenerCount(event), 1, `window: ${String(event)}`);
-  });
-});
+}
 
 test('a new tab is painted once, in its final color', async () => {
   const { window, roots } = setUp();
@@ -85,6 +90,81 @@ test('a 13th project takes the color of a project whose tab was closed', async (
   await window.exitTab(uids[3]);
   await window.tab(roots[12]);
   assert.equal(window.color, colors[3]);
+});
+
+test('a project that lost its color to a new one gets another when it comes back', async () => {
+  const { window, roots } = setUp();
+  const uids = await open(window, roots.slice(0, 12));
+  const colors = await look(window, uids);
+  await window.exitTab(uids[3]);
+  await window.exitTab(uids[4]);
+  await window.tab(roots[12]);
+  assert.equal(window.color, colors[3], 'the color unused for the longest time');
+  await window.tab(roots[3]);
+  assert.equal(window.color, colors[4]);
+});
+
+for (const others of [0, 1, 4, 10]) {
+  test(`cd through 24 projects changes the color every time, ${others} other projects open`, async () => {
+    const { machine, window } = setUp();
+    const folder = (i) => `/Users/will/walk/p${i}`;
+    for (let i = 0; i < 40; i++) machine.gitInit(folder(i));
+    const uids = await open(window, Array.from({ length: others }, (_, i) => folder(30 + i)));
+    const taken = await look(window, uids);
+    const uid = await window.tab(folder(0));
+    let before = window.color;
+    for (let i = 1; i < 24; i++) {
+      const color = await window.cd(uid, folder(i));
+      assert.notEqual(color, before, `cd number ${i}`);
+      assert.ok(!taken.includes(color), `cd number ${i} differs from the other open tabs`);
+      before = color;
+    }
+    assert.deepEqual(await look(window, uids), taken, 'the other tabs keep their colors');
+
+    // Back and forth between two projects: two colors, and they stay.
+    await window.focus(uid);
+    const back = [];
+    for (let i = 0; i < 8; i++) back.push(await window.cd(uid, folder(25 + (i % 2))));
+    assert.notEqual(back[0], back[1]);
+    assert.deepEqual(back, Array.from({ length: 8 }, (_, i) => back[i % 2]));
+  });
+}
+
+test('with one free color, a tab keeps it rather than copy another open tab', async () => {
+  const { window, roots } = setUp();
+  const uids = await open(window, roots.slice(0, 12));
+  const colors = await look(window, uids);
+  assert.equal(await window.cd(uids[11], roots[12]), colors[11]);
+  assert.equal(await window.cd(uids[11], roots[13]), colors[11]);
+});
+
+test('a tab in the background does not repaint the window', async () => {
+  const { window, roots } = setUp();
+  const [first, second] = await open(window, [roots[0], roots[1]]);
+  const color = await window.focus(first);
+  window.painted.length = 0;
+  assert.equal(await window.cd(second, roots[2]), color);
+  assert.deepEqual(window.painted, []);
+  assert.notEqual(await window.focus(second), color);
+});
+
+test('a closed tab leaves nothing behind in the window', async () => {
+  const { window, roots } = setUp();
+  const [first, second] = await open(window, [roots[0], roots[1]]);
+  const color = await window.focus(second);
+  await window.exitTab(first);
+  assert.equal(await window.focus(first), color);
+});
+
+test('a reload during a slow lookup does not paint a passing color', async () => {
+  const { machine, window, roots } = setUp();
+  machine.delays.set(roots[0], 30);
+  window.openTab(roots[0]);
+  await window.reload();
+  assert.deepEqual(window.painted, []);
+  await sleep(100);
+  await settle();
+  assert.deepEqual(window.painted, [window.color]);
 });
 
 test('closing a whole window frees its colors too', async () => {
