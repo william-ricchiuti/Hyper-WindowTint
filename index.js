@@ -442,7 +442,7 @@ function installOsc7Handler(uid, term) {
       try {
         window.rpc.emit('windowtint:cwd-change', { uid, report });
       } catch (e) { /* only a tint */ }
-      return true;
+      return false; // let other plugins' handlers see the report too
     });
   } catch (e) {
     return null;

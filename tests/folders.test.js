@@ -166,3 +166,16 @@ test('finds .git folders and .git files on a real disk', async () => {
     fs.rmSync(temp, { recursive: true, force: true });
   }
 });
+
+test('other plugins still see the folder reports', async () => {
+  const { window } = setUp();
+  const uid = await window.tab(`${CODE}/a`);
+  const terminal = window.terminal(uid);
+  let seen = 0;
+  terminal.handlers.push(() => { seen += 1; return false; });
+  terminal.mount();
+  terminal.print(`file://Mac.local${CODE}/b`);
+  assert.equal(seen, 1);
+  terminal.unmount();
+  assert.equal(terminal.handlers.length, 1, 'only the plugin\'s own handler is removed');
+});
