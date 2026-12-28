@@ -1,25 +1,26 @@
 # hyper-windowtint
 
-Colors every Hyper window based on the project folder its active tab is in. Open five Hyper windows against five different projects and you can tell them apart at a glance.
+Colors every Hyper window by the project folder its active tab is in.
 
-Groups sessions by project root (the nearest `.git` walked up from cwd, or the raw cwd if no git repo is found), then assigns each project a random color from a curated 12-slot palette for the current Hyper run. The plugin prefers palette slots that aren't already taken by other open projects, so the first 12 distinct projects you open in one Hyper session are guaranteed to get 12 distinct colors. Restart Hyper and colors reshuffle. Shells that emit OSC 7 retint live when you `cd` between projects.
+A project is the nearest folder with a `.git`, looking upward from the tab's folder but no higher than your home folder. Without one, the folder itself counts as the project. Each project gets a color from a 12-color palette, and all its tabs and windows share it.
 
 The plugin paints, in the active project's color:
 
 - a thin border around the window
-- a colored top line in the tab bar
-- a subtle gradient tint on the active tab's background
-- an optional uppercase color-name label in the top-right corner (off by default; opt in with `showBadge: true`)
+- a subtle gradient on the active tab's background
+- the color's name in the top-right corner (off by default, turn it on with `showBadge: true`)
 
-The color signal lives on the window, not on individual tabs. Inside a window with multiple tabs, switching to a tab in a different project retints the whole window; switching between same-project tabs leaves the color unchanged. If cwd resolution ever fails entirely, the plugin falls back to the session UID so the window still gets a color.
+The color belongs to the window, not to each tab. Switching to a tab in another project recolors the whole window.
 
-## Screenshots
+There are sibling plugins for [Ghostty](https://github.com/william-ricchiuti/Ghostty-Window-Tint) and [WezTerm](https://github.com/william-ricchiuti/Wezterm-Window-Tint).
+
+## Screenshot
 
 ![Four Hyper windows, each in a different project folder, with the plugin giving each its own colored border](https://raw.githubusercontent.com/william-ricchiuti/Hyper-WindowTint/main/docs/demo-hero.png)
 
-Four Hyper windows open against four different projects — each gets its own border color, so a glance at the screen tells you which terminal belongs to which codebase.
-
 ## Install
+
+Needs Hyper 3.1.0 or later.
 
 ### From npm (recommended)
 
@@ -27,8 +28,7 @@ Four Hyper windows open against four different projects — each gets its own bo
 hyper i hyper-windowtint
 ```
 
-`hyper i` adds the plugin to the `plugins` array in `~/.hyper.js` and installs
-it. Restart Hyper afterward.
+This adds the plugin to `~/.hyper.js` and installs it. Restart Hyper afterward.
 
 If you prefer to edit `~/.hyper.js` by hand:
 
@@ -41,86 +41,23 @@ module.exports = {
 };
 ```
 
+To make the color change when you `cd`, most shells need [a few more lines](#changing-color-when-you-cd).
+
+Restart Hyper after an update too. Until then, open windows run the old half of the plugin.
+
+The Hyper 4 pre-releases keep their config in `~/.config/Hyper/hyper.json`, with the same option names. This plugin has not been run in Hyper 4.
+
 ### Local dev
 
-Hyper supports local plugins out of the box. Drop this folder into:
+Put this folder at `~/.hyper_plugins/local/hyper-windowtint` and add `localPlugins: ['hyper-windowtint']` to `~/.hyper.js`, next to `plugins`. Restart Hyper after changing `index.js`.
 
-```
-~/.hyper_plugins/local/hyper-windowtint
-```
+## Changing color when you `cd`
 
-Then in `~/.hyper.js`:
+A tab gets its color when it opens. To change it when you `cd`, the shell has to report its folder with an escape sequence called OSC 7. In Hyper, fish 4.0 and later and [oh-my-zsh](https://ohmyz.sh) do that by themselves. Older fish versions, Starship, Powerlevel10k and the zsh setup that comes with macOS do not.
 
-```js
-module.exports = {
-  config: {
-    // ...your existing config
-  },
-  plugins: [],
-  localPlugins: ['hyper-windowtint'],
-};
-```
+For the others, add the lines below. If you have an older version of this snippet, replace it: these lines also handle folder names with characters like `%` and `#`.
 
-Restart Hyper (or `Cmd+Shift+R` to reload the renderer).
-
-## Config
-
-All options live under `config.windowTint` in `~/.hyper.js`:
-
-```js
-module.exports = {
-  config: {
-    windowTint: {
-      borderWidth: '3px',      // CSS string
-      showBadge: false,        // optional uppercase color-name label in the corner (default off)
-      glow: true,              // inner glow effect on the window border
-      palette: [               // optional — override the default palette
-        { name: 'red',   hex: '#ef4444' },
-        { name: 'green', hex: '#22c55e' },
-        { name: 'blue',  hex: '#3b82f6' },
-      ],
-    },
-  },
-  localPlugins: ['hyper-windowtint'],
-};
-```
-
-Palette entries must include both a non-empty `name` and a 6- or 8-digit hex color. Invalid entries are ignored; if none are valid, the default palette is used.
-
-## How it works
-
-**Main process:**
-
-- `decorateSessionOptions(options)` runs when a new session is about to be spawned. The plugin schedules async cwd resolution through `realpath`, walks upward looking for a `.git` directory or file (if found, that path is the project group; otherwise the raw cwd is the group), and assigns the group a random seed for the current Hyper main-process lifetime. Seed assignment prefers palette indices not already used by other open projects so the first 12 distinct projects get 12 distinct colors. Caches `cwd → project root`, `project root → seed`, and `uid → seed` (with a short expiry).
-- `onWindow(win)` wraps `win.rpc.emit` so that immediately before Hyper's own `'session add'` IPC reaches the renderer, the plugin emits a `'windowtint:session-seed'` event with `{uid, seed}`. This avoids a uid→project color flicker on session creation. The wrap is idempotent per window, and reload-stable state on `win.rpc` lets the persistent wrapper consume seeds from the newest plugin module after hot reloads.
-- `onUnload` clears the caches and restores the original `win.rpc.emit`.
-
-**Renderer process:**
-
-- `decorateTerm` registers an OSC 7 handler on each tab's xterm instance. When a shell reports a new cwd, the renderer asks the main process for that cwd's current project-group seed and retints.
-- `decorateConfig` injects CSS that styles `.hyper_main` (window border + glow), the tab bar's top line, and the active tab's background gradient using CSS custom properties (`--tint-color`, `--tint-glow`, `--tint-tab-bg`, `--tint-name`).
-- A `window.rpc.on('windowtint:session-seed', ...)` listener (installed lazily by the middleware and removed on renderer unload) caches `uid → seed`. If a seed arrives after the session has already been tinted, the active session retints immediately.
-- Redux middleware listens for `SESSION_ADD` and `SESSION_SET_ACTIVE`, looks up the cached seed by uid (falls back to the uid itself), maps it to the palette, and writes the resulting color to the root element's CSS variables.
-
-## Project grouping
-
-Color assignment is intentionally not permanent. The grouping rules are:
-
-- Sessions whose cwd resolves to the same project root (nearest `.git`, or the raw cwd if there's no repo) share a color for the current Hyper run.
-- The window's visible color follows whichever tab is currently active. Switching active tab to a different project retints the window; switching to a same-project tab leaves it alone.
-- After restarting Hyper, projects can receive different colors.
-- If Hyper does not provide a cwd, the plugin falls back to the session UID.
-
-Live retinting after `cd` requires OSC 7 cwd reporting from the shell. Many modern prompts/shell integrations already emit it; if yours does not, the color is set when a tab is created and stays put until you switch active tabs or restart Hyper.
-
-The plugin uses two custom Hyper RPC event names internally: `windowtint:session-seed` and `windowtint:cwd-change`. This depends on Hyper's current runtime RPC passthrough for arbitrary event names.
-
-## Enabling OSC 7 in your shell
-
-Add one of the snippets below if `cd`-ing inside a tab does not retint it. Most
-modern prompts (Starship, Powerlevel10k, fish ≥ 3, recent macOS zsh,
-Warp/iTerm integrations) already emit OSC 7, so try it first before adding
-anything.
+They were run in zsh 5.9, bash 5.2 and fish 3.7 on Linux. The bash 3.2 that comes with macOS was not tested.
 
 ### zsh
 
@@ -128,8 +65,10 @@ Add to `~/.zshrc`:
 
 ```zsh
 _osc7_cwd() {
-  local host="${HOST:-localhost}"
-  printf '\e]7;file://%s%s\e\\' "$host" "$PWD"
+  emulate -L zsh -o extendedglob -o no_multibyte
+  local LC_ALL=C
+  printf '\e]7;file://%s%s\e\\' "${HOST:-localhost}" \
+    "${PWD//(#m)[^A-Za-z0-9\/._~-]/%${(l:2::0:)$(( [##16] #MATCH ))}}"
 }
 autoload -Uz add-zsh-hook
 add-zsh-hook chpwd _osc7_cwd
@@ -138,33 +77,101 @@ add-zsh-hook precmd _osc7_cwd
 
 ### bash
 
-Add to `~/.bashrc`:
+Add to the end of `~/.bashrc` (on a Mac: `~/.bash_profile`):
 
 ```bash
 _osc7_cwd() {
-  printf '\e]7;file://%s%s\e\\' "${HOSTNAME:-localhost}" "$PWD"
+  local status=$? LC_ALL=C i c out=
+  for (( i = 0; i < ${#PWD}; i++ )); do
+    c=${PWD:i:1}
+    case $c in
+      [a-zA-Z0-9/._~-]) out+=$c ;;
+      *) printf -v c '%d' "'$c"; printf -v c '%%%02X' $(( c & 255 )); out+=$c ;;
+    esac
+  done
+  printf '\e]7;file://%s%s\e\\' "${HOSTNAME:-localhost}" "$out"
+  return $status
 }
-PROMPT_COMMAND='_osc7_cwd;'"${PROMPT_COMMAND:-}"
+if [[ ${PROMPT_COMMAND[*]} != *_osc7_cwd* ]]; then
+  PROMPT_COMMAND="_osc7_cwd${PROMPT_COMMAND:+; $PROMPT_COMMAND}"
+fi
 ```
 
-### fish
+It keeps your own `PROMPT_COMMAND` and the last exit code.
+
+### fish before 4.0
 
 Add to `~/.config/fish/config.fish`:
 
 ```fish
-function osc7_cwd --on-variable PWD
-    printf '\e]7;file://%s%s\e\\' (hostname) "$PWD"
+if status is-interactive
+    function _osc7_cwd --on-event fish_prompt
+        printf '\e]7;file://%s%s\e\\' $hostname (string escape --style=url -- $PWD)
+    end
 end
-osc7_cwd
 ```
+
+## Settings
+
+All options live under `config.windowTint` in `~/.hyper.js`. Changes apply when you save the file.
+
+```js
+module.exports = {
+  config: {
+    windowTint: {
+      borderWidth: '3px',      // a CSS length, or a number of pixels; 0 for no border
+      showBadge: false,        // show the color's name in the top-right corner
+      glow: true,              // soft inner glow along the window border
+      palette: [               // optional, replaces the default palette
+        { name: 'red',   hex: '#ef4444' },
+        { name: 'green', hex: '#22c55e' },
+        { name: 'blue',  hex: '#3b82f6' },
+      ],
+    },
+  },
+  plugins: ['hyper-windowtint'],
+};
+```
+
+A palette color has 3, 6 or 8 hex digits. Without a `name`, the badge shows the hex. Entries without a usable color are skipped with a console warning, and if none are left, the default palette is used. A `borderWidth` that isn't a length falls back to `3px`.
+
+## How colors are picked
+
+- The first project's color comes from its path. Each next project gets the unused color whose hue is farthest from the ones in use. Start Hyper, open the same projects in the same order, and the first 12 get the same colors as last time.
+- Colors are kept while Hyper runs and forgotten when you quit. In another order, projects can get other colors.
+- A project keeps its color after its last tab closes. Once every color has been handed out, a new project takes the one that no open tab has used for the longest time.
+- With more open projects than colors (12 by default), colors repeat.
+- A folder reached through a symlink counts as the folder it points to.
+- Changing `palette` hands out new colors.
+
+## Known limitations
+
+- **ssh.** If the remote shell reports its folder, every folder on that computer counts as its own project, because the plugin can't look for `.git` there. If it doesn't, the color stays as it was.
+- **Similar colors.** Some colors look nearly the same to color-blind people. In a simulation: sky and fuchsia, amber and lime, and indigo and violet with deuteranopia; indigo, violet and fuchsia with protanopia. Turn on `showBadge` to see the name, or set your own `palette`.
+- **The badge is faint.** Its contrast on black is between 2.7:1 and 4.5:1. It can overlap the last tab's close icon, or the window buttons on Windows and Linux.
+- **Hyper 4 profiles.** The plugin has one palette at a time. If your profiles set different ones, the one Hyper read last wins.
+
+## How it works
+
+Hyper loads the plugin twice, once in its main process and once in every window.
+
+- **The main process** picks the colors, because only it sees your config and all windows. When a tab opens or its shell reports a folder, it looks for the project in the background and sends the window a color.
+- **Each window** paints what it is told, by setting CSS variables such as `--tint-color`. It listens for OSC 7 in each tab and passes the reports on. Until a new tab's color arrives, the window keeps the one it has.
+
+## Tests
+
+```
+npm test
+```
+
+Nothing to install. The tests use a stand-in for Hyper (`tests/hyper.js`), not a real Hyper window. They also run the snippets above in the shells you have.
 
 ## Roadmap
 
-1. **Per-tab outlines for inactive tabs.** Today the color signal is window-level (whichever tab is active). The original plan was to also outline each tab in the tab bar with its own project color, but Hyper 3.x's Tab component drops most plugin-injected props, so it would need a renderer-side DOM observer approach. Deferred until that's worth building.
-2. **Optional color labels.** Expose the current in-memory project group color so helper scripts can find matching windows without making the assignment permanent.
-3. **Admin/sudo override.** Force red for elevated shells (steal this from `hyperborder`'s `adminBorderColors`).
-4. **OKLCH-spaced palette generator** for any N colors with guaranteed perceptual distinctness.
-5. **Tests.** Pure-function tests for `hashToIndex`, `parseOsc7Cwd`, `readUserConfig`, and `withAlpha`.
+1. **Per-tab outlines for inactive tabs**, each in its own project's color.
+2. **Optional color labels**, so helper scripts can find matching windows.
+3. **Admin/sudo override**: red for elevated shells.
+4. **Palette generator** for any number of colors that are easy to tell apart.
 
 ## License
 
